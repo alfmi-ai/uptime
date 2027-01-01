@@ -1,12 +1,13 @@
 import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { checkTcpPortFromRemote } from './checks.js';
 import { verifyIpfsPublication } from './ipfs-verification.js';
+import { createPlaywrightScreenshotter } from './screenshots.js';
 
 dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
 
@@ -82,6 +83,10 @@ export function createUptimeWebappServer({
   jobsPath = process.env.UPTIME_WEBAPP_JOBS_DATA || join(dataRoot, 'jobs.json'),
   historyPath = process.env.UPTIME_WEBAPP_HISTORY_DATA || join(dataRoot, 'history.jsonl'),
   orderPath = process.env.UPTIME_WEBAPP_ORDER_DATA || join(dataRoot, 'monitor-order.json'),
+  screenshotDir = process.env.UPTIME_WEBAPP_SCREENSHOTS_DIR || join(dataRoot, 'screenshots'),
+  screenshotRetentionMs = 24 * 60 * 60 * 1000,
+  screenshotPruneIntervalMs = 60 * 60 * 1000,
+  captureScreenshot,
   fetchImpl = fetch,
   checkTcp = checkTcpPortFromRemote,
   verifyIpfs = verifyIpfsPublication,
@@ -93,8 +98,12 @@ export function createUptimeWebappServer({
   let settingsWrite = Promise.resolve();
   let historyWrite = Promise.resolve();
   let orderWrite = Promise.resolve();
+  let screenshotPruneTimer;
+  let lastScreenshotPruneAt = 0;
   const jobTimers = new Map();
   const jobStates = new Map();
+  const screenshotter = captureScreenshot ? null : createPlaywrightScreenshotter();
+  const capturePageScreenshot = captureScreenshot || ((url, screenshotPath) => screenshotter.capture(url, screenshotPath));
 
   async function loadSettings() {
     let saved;
@@ -123,13 +132,45 @@ export function createUptimeWebappServer({
     return settings;
   }
 
+  async function pruneScreenshots(now = Date.now()) {
+    lastScreenshotPruneAt = now;
+    let names;
+    try { names = await readdir(screenshotDir); }
+    catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    const cutoff = now - screenshotRetentionMs;
+    await Promise.all(names.filter((name) => name.endsWith('.png')).map(async (name) => {
+      const screenshotPath = join(screenshotDir, name);
+      try {
+        const info = await stat(screenshotPath);
+        if (info.mtimeMs <= cutoff) await unlink(screenshotPath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') console.error(`[Uptime checks] Could not prune screenshot ${name}`, { error: error.message || String(error) });
+      }
+    }));
+  }
+
+  async function pruneScreenshotsIfDue() {
+    if (Date.now() - lastScreenshotPruneAt < screenshotPruneIntervalMs) return;
+    try { await pruneScreenshots(); }
+    catch (error) { console.error('[Uptime checks] Could not prune old screenshots', { error: error.message || String(error) }); }
+  }
+
+  function createHistoryId() {
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
   async function addHistory(entry) {
-    const historyEntry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ranAt: new Date().toISOString(), kind: 'request', ...entry };
+    const { id = createHistoryId(), ...rest } = entry;
+    const historyEntry = { id, ranAt: new Date().toISOString(), kind: 'request', ...rest };
     historyWrite = historyWrite.catch(() => {}).then(async () => {
       await mkdir(dirname(historyPath), { recursive: true });
       await appendFile(historyPath, `${JSON.stringify(historyEntry)}\n`, 'utf8');
     });
     await historyWrite;
+    return historyEntry;
   }
 
   async function loadHistory(limit = defaultHistoryLimit) {
@@ -233,10 +274,21 @@ export function createUptimeWebappServer({
       });
       const latencyMs = Date.now() - startedAt;
       await response.body?.cancel().catch(() => {});
-      await addHistory({ job: name, outcome: response.ok ? 'ok' : 'http-error', url, status: response.status, latencyMs });
+      const historyId = createHistoryId();
+      let screenshot;
+      try {
+        await mkdir(screenshotDir, { recursive: true });
+        await pruneScreenshotsIfDue();
+        const filename = `${historyId}.png`;
+        await capturePageScreenshot(url, join(screenshotDir, filename));
+        screenshot = `/api/screenshots/${filename}`;
+      } catch (error) {
+        console.error(`[Uptime checks] Could not save screenshot for ${name}`, { error: error.message || String(error) });
+      }
+      await addHistory({ id: historyId, job: name, outcome: response.ok ? 'ok' : 'http-error', url, status: response.status, latencyMs, ...(screenshot ? { screenshot } : {}) });
       historyRecorded = true;
       if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}.`);
-      return { url, status: response.status, latencyMs };
+      return { url, status: response.status, latencyMs, ...(screenshot ? { screenshot } : {}) };
     } catch (error) {
       if (!historyRecorded) await addHistory({ job: name, outcome: 'failed', url, latencyMs: Date.now() - startedAt, error: error.message || String(error) });
       throw error;
@@ -355,6 +407,23 @@ export function createUptimeWebappServer({
       catch (error) { return json(response, 500, { error: error.message || 'Could not load uptime history.' }); }
     }
 
+    if (url.pathname.startsWith('/api/screenshots/')) {
+      if (request.method !== 'GET') return json(response, 405, { error: 'Method not allowed.' });
+      let filename;
+      try { filename = decodeURIComponent(url.pathname.slice('/api/screenshots/'.length)); }
+      catch { return json(response, 404, { error: 'Screenshot not found.' }); }
+      if (!/^[A-Za-z0-9_-]+\.png$/.test(filename)) return json(response, 404, { error: 'Screenshot not found.' });
+      try {
+        const content = await readFile(join(screenshotDir, filename));
+        response.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'private, max-age=86400, immutable' });
+        response.end(content);
+      } catch (error) {
+        if (error.code === 'ENOENT') return json(response, 404, { error: 'Screenshot not found.' });
+        return json(response, 500, { error: 'Could not load screenshot.' });
+      }
+      return;
+    }
+
     if (url.pathname.startsWith('/api/')) return json(response, 404, { error: 'Not found.' });
     if (request.method !== 'GET') {
       response.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
@@ -377,10 +446,19 @@ export function createUptimeWebappServer({
     }
   });
 
-  server.on('listening', () => scheduleJobs().catch((error) => console.error('[Uptime checks] Could not initialize jobs:', error)));
+  server.on('listening', () => {
+    pruneScreenshots().catch((error) => console.error('[Uptime checks] Could not prune old screenshots', { error: error.message || String(error) }));
+    screenshotPruneTimer = setInterval(() => {
+      pruneScreenshots().catch((error) => console.error('[Uptime checks] Could not prune old screenshots', { error: error.message || String(error) }));
+    }, screenshotPruneIntervalMs);
+    screenshotPruneTimer.unref?.();
+    scheduleJobs().catch((error) => console.error('[Uptime checks] Could not initialize jobs:', error));
+  });
   server.on('close', () => {
     for (const timeout of jobTimers.values()) clearTimeoutImpl(timeout);
     jobTimers.clear();
+    clearInterval(screenshotPruneTimer);
+    screenshotter?.close().catch(() => {});
   });
   return server;
 }

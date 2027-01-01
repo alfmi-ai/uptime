@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -25,6 +25,7 @@ test('serves the standalone dashboard and manages its own job settings', async (
   const server = createUptimeWebappServer({
     jobsPath: join(directory, 'jobs.json'),
     historyPath: join(directory, 'history.jsonl'),
+    captureScreenshot: async () => {},
     fetchImpl: async (...args) => {
       requests.push(args);
       return new Response(null, { status: 200 });
@@ -73,6 +74,7 @@ test('runs the second HTTPS monitors on seconds-based intervals', async (t) => {
   const server = createUptimeWebappServer({
     jobsPath: join(directory, 'jobs.json'),
     historyPath: join(directory, 'history.jsonl'),
+    captureScreenshot: async () => {},
     fetchImpl: async (...args) => {
       requests.push(args);
       return new Response(null, { status: 200 });
@@ -179,6 +181,126 @@ test('serves only the most recent history entries when a limit is requested', as
 
   const invalid = await (await fetch(`${origin}/api/uptime-history?limit=nope`)).json();
   assert.equal(invalid.length, 3);
+});
+
+test('saves a page screenshot for each web check and serves it', async (t) => {
+  const directory = await createTempDirectory(t);
+  const screenshotDir = join(directory, 'screenshots');
+  const captured = [];
+  const scheduledCallbacks = [];
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const server = createUptimeWebappServer({
+    jobsPath: join(directory, 'jobs.json'),
+    historyPath: join(directory, 'history.jsonl'),
+    screenshotDir,
+    captureScreenshot: async (url, screenshotPath) => {
+      captured.push({ url, screenshotPath });
+      await writeFile(screenshotPath, png);
+    },
+    fetchImpl: async () => new Response(null, { status: 200 }),
+    setTimeoutImpl: (callback) => {
+      scheduledCallbacks.push(callback);
+      return { unref() {} };
+    },
+    clearTimeoutImpl: () => {}
+  });
+  const origin = await listen(server, t);
+  await new Promise(setImmediate);
+
+  await fetch(`${origin}/api/jobs`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ httpLochner: { enabled: true } })
+  });
+  await scheduledCallbacks.shift()();
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].url, 'http://lochner.tech');
+  const history = await (await fetch(`${origin}/api/uptime-history`)).json();
+  const entry = history[0];
+  assert.ok(entry.id);
+  assert.equal(entry.screenshot, `/api/screenshots/${entry.id}.png`);
+  assert.equal(captured[0].screenshotPath, join(screenshotDir, `${entry.id}.png`));
+
+  const image = await fetch(`${origin}${entry.screenshot}`);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), png);
+  assert.equal((await fetch(`${origin}/api/screenshots/missing.png`)).status, 404);
+  assert.equal((await fetch(`${origin}/api/screenshots/..%2Fsecret.png`)).status, 404);
+  assert.equal((await fetch(`${origin}${entry.screenshot}`, { method: 'POST' })).status, 405);
+});
+
+test('records the check even when its screenshot cannot be saved', async (t) => {
+  const directory = await createTempDirectory(t);
+  const scheduledCallbacks = [];
+  const server = createUptimeWebappServer({
+    jobsPath: join(directory, 'jobs.json'),
+    historyPath: join(directory, 'history.jsonl'),
+    screenshotDir: join(directory, 'screenshots'),
+    captureScreenshot: async () => { throw new Error('Browser unavailable.'); },
+    fetchImpl: async () => new Response(null, { status: 200 }),
+    setTimeoutImpl: (callback) => {
+      scheduledCallbacks.push(callback);
+      return { unref() {} };
+    },
+    clearTimeoutImpl: () => {}
+  });
+  const origin = await listen(server, t);
+  await new Promise(setImmediate);
+
+  await fetch(`${origin}/api/jobs`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ httpLochner: { enabled: true } })
+  });
+  await scheduledCallbacks.shift()();
+
+  const history = await (await fetch(`${origin}/api/uptime-history`)).json();
+  assert.equal(history[0].outcome, 'ok');
+  assert.equal('screenshot' in history[0], false);
+});
+
+test('prunes screenshots older than 24 hours', async (t) => {
+  const directory = await createTempDirectory(t);
+  const screenshotDir = join(directory, 'screenshots');
+  await mkdir(screenshotDir, { recursive: true });
+  const oldPath = join(screenshotDir, 'old.png');
+  const recentPath = join(screenshotDir, 'recent.png');
+  await writeFile(oldPath, 'old');
+  await writeFile(recentPath, 'recent');
+  const now = Date.now();
+  await utimes(oldPath, new Date(now - 25 * 60 * 60 * 1000), new Date(now - 25 * 60 * 60 * 1000));
+  await utimes(recentPath, new Date(now - 60 * 60 * 1000), new Date(now - 60 * 60 * 1000));
+
+  const scheduledCallbacks = [];
+  const server = createUptimeWebappServer({
+    jobsPath: join(directory, 'jobs.json'),
+    historyPath: join(directory, 'history.jsonl'),
+    screenshotDir,
+    captureScreenshot: async (url, screenshotPath) => writeFile(screenshotPath, 'new'),
+    fetchImpl: async () => new Response(null, { status: 200 }),
+    setTimeoutImpl: (callback) => {
+      scheduledCallbacks.push(callback);
+      return { unref() {} };
+    },
+    clearTimeoutImpl: () => {}
+  });
+  const origin = await listen(server, t);
+  await new Promise(setImmediate);
+
+  await fetch(`${origin}/api/jobs`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ httpLochner: { enabled: true } })
+  });
+  await scheduledCallbacks.shift()();
+
+  await assert.rejects(stat(oldPath), { code: 'ENOENT' });
+  assert.equal((await stat(recentPath)).isFile(), true);
+  const history = await (await fetch(`${origin}/api/uptime-history`)).json();
+  const screenshotPath = join(screenshotDir, `${history[0].id}.png`);
+  assert.equal((await stat(screenshotPath)).isFile(), true);
 });
 
 test('hides news and lemmy graphs unless their environment flags are enabled', async (t) => {

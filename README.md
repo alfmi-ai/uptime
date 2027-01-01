@@ -12,11 +12,17 @@ external service is required.
 
 ```sh
 npm install
+npx playwright install chromium
 cp .env.example .env
 npm start
 ```
 
 Open <http://127.0.0.1:4175>.
+
+Chromium is used to save a screenshot of each HTTP/HTTPS page when its check
+runs. Hovering over a point on a latency graph shows the screenshot from that
+check. Screenshots older than 24 hours are pruned automatically. If Chromium is
+unavailable, checks still run and record their results without a screenshot.
 
 ## Configuration
 
@@ -30,6 +36,7 @@ environment take precedence.
 | `UPTIME_WEBAPP_JOBS_DATA` | `./data/jobs.json` | Job settings file. |
 | `UPTIME_WEBAPP_HISTORY_DATA` | `./data/history.jsonl` | Check history file. |
 | `UPTIME_WEBAPP_ORDER_DATA` | `./data/monitor-order.json` | Monitor display order file. |
+| `UPTIME_WEBAPP_SCREENSHOTS_DIR` | `./data/screenshots` | Directory where check screenshots are saved. |
 | `SHOW_NEWS_GRAPHS` | unset (hidden) | Set to `true` to show the `news.lochner.tech` monitors. When unset, they are hidden. |
 | `SHOW_LEMMY_GRAPHS` | unset (hidden) | Set to `true` to show the `lemmy.lochner.tech` monitors. When unset, they are hidden. |
 | `IPFS_PUBLISHING_HOST` | none | IP address or hostname of the IPFS publishing target. Required to enable the IPFS publishing monitor. |
@@ -66,4 +73,5 @@ npm test
 - `server.js` - HTTP server, scheduler, settings, and history API
 - `checks.js` - remote TCP port check
 - `ipfs-verification.js` - IPFS manifest and gateway verification
+- `screenshots.js` - headless Chromium page screenshot capture
 - `index.html`, `app.js`, `styles.css` - dashboard frontend
