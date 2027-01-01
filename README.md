@@ -21,8 +21,8 @@ Open <http://127.0.0.1:4175>.
 
 Chromium is used to save a screenshot of each HTTP/HTTPS page when its check
 runs. Hovering over a point on a latency graph shows the screenshot from that
-check. If Chromium is unavailable, checks still run and record their results
-without a screenshot.
+check. Screenshots older than 24 hours are pruned automatically. If Chromium is
+unavailable, checks still run and record their results without a screenshot.
 
 ## Configuration
 
