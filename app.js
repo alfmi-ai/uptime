@@ -464,14 +464,31 @@ function drawUptimeChart(chart, allChecks, { full = false } = {}) {
     const showTooltip = () => {
       const title = document.createElement('strong');
       title.textContent = time;
+      const content = [title];
+      if (check.screenshot) {
+        const image = document.createElement('img');
+        image.src = check.screenshot;
+        image.alt = `Saved screenshot from ${time}`;
+        image.loading = 'lazy';
+        image.decoding = 'async';
+        image.addEventListener('error', () => image.remove());
+        content.push(image);
+      }
       const text = document.createElement('span');
       text.textContent = detail;
-      tooltip.replaceChildren(title, text);
+      content.push(text);
+      tooltip.replaceChildren(...content);
+      tooltip.hidden = false;
       const pointBounds = point.getBoundingClientRect();
       const chartBounds = chart.getBoundingClientRect();
-      tooltip.style.left = `${pointBounds.left + pointBounds.width / 2 - chartBounds.left}px`;
-      tooltip.style.top = `${pointBounds.top - chartBounds.top}px`;
-      tooltip.hidden = false;
+      const tooltipWidth = tooltip.offsetWidth;
+      const tooltipHeight = tooltip.offsetHeight;
+      const pointCenterX = pointBounds.left + pointBounds.width / 2 - chartBounds.left;
+      const halfWidth = tooltipWidth / 2;
+      tooltip.style.left = `${Math.min(Math.max(pointCenterX, halfWidth), Math.max(halfWidth, chartBounds.width - halfWidth))}px`;
+      const above = pointBounds.top - tooltipHeight - 12 >= 0;
+      tooltip.classList.toggle('below', !above);
+      tooltip.style.top = `${(above ? pointBounds.top : pointBounds.bottom) - chartBounds.top}px`;
     };
     point.addEventListener('mouseenter', showTooltip);
     point.addEventListener('mouseleave', hideTooltip);

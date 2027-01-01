@@ -56,8 +56,11 @@ button { -webkit-tap-highlight-color:transparent; }
 .monitor-chart circle:is(:hover,:focus) { r:6px; fill:var(--blue); }
 .monitor-chart circle.failed { fill:#d43f58; stroke:#d43f58; }
 .monitor-tooltip { position:absolute; z-index:2; display:grid; gap:2px; min-width:max-content; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:var(--ink); color:var(--bg); font-size:10px; pointer-events:none; transform:translate(-50%,calc(-100% - 8px)); box-shadow:0 6px 18px #0003; }
+.monitor-tooltip.below { transform:translate(-50%,8px); }
 .monitor-tooltip[hidden] { display:none; }
 .monitor-tooltip span { opacity:.8; }
+.monitor-tooltip img { display:block; width:220px; max-width:min(60vw,320px); aspect-ratio:16/9; margin:4px 0 2px; border-radius:5px; object-fit:cover; background:var(--bg); }
+.uptime-full-chart .monitor-tooltip img { width:320px; }
 .monitor-legend { display:flex; justify-content:space-between; color:var(--muted); font-size:10px; }
 .uptime-chart-dialog { box-sizing:border-box; width:100vw; max-width:none; height:100dvh; max-height:none; margin:0; padding:24px 30px; border:0; background:var(--bg); color:var(--ink); }
 .uptime-chart-dialog::backdrop { background:#0008; }
